@@ -1,152 +1,144 @@
-# BEFORE
-def plot_all_horizons(
-    pred_2023: pd.DataFrame,
-    pred_2024: pd.DataFrame,
-    pred_2025: pd.DataFrame,
-    target_metric: str,
-    model_label: str = "SARIMAX",
-) -> None:
-    horizon_specs = [
-        ("2023 Test Horizon (tuning)", pred_2023),
-        ("2024 Test Horizon (tuning)", pred_2024),
-        ("2025 Production Forecast",   pred_2025),
-    ]
-    fig, axes = plt.subplots(1, 3, figsize=(30, 6))
+# config.yaml
 
-# AFTER
-def plot_all_horizons(
-    pred_2024: pd.DataFrame,
-    pred_2025: pd.DataFrame,
-    target_metric: str,
-    model_label: str = "SARIMAX",
-    pred_2023: pd.DataFrame | None = None,   # optional
-) -> None:
-    horizon_specs = []
-    if pred_2023 is not None:
-        horizon_specs.append(("2023 Test Horizon (tuning)", pred_2023))
-    horizon_specs += [
-        ("2024 Test Horizon (tuning)", pred_2024),
-        ("2025 Production Forecast",   pred_2025),
-    ]
-    n_panels = len(horizon_specs)
-    fig, axes = plt.subplots(1, n_panels, figsize=(10 * n_panels, 6))
-    if n_panels == 1:
-        axes = [axes]   # ensure iterable when only one panel
+# ── Auto-ARIMA settings for covariate forecasting (Notebook 02 only) ─────────
+auto_arima:
+  seasonal:          true
+  m:                 12
+  start_p:           0
+  start_q:           0
+  max_p:             1
+  max_q:             3
+  start_P:           0
+  start_Q:           0
+  max_P:             2
+  max_Q:             2
+  d:                 null     # null → auto-select via unit-root test
+  D:                 null     # null → auto-select
+  stepwise:          true
+  suppress_warnings: true
+  error_action:      "ignore"
 
-# BEFORE
-def evaluate_pred_df(
-    pred_df: pd.DataFrame,
-    model_label: str,
-    target_metric: str,
-) -> None:
+# ADD to the imports cell
+from pmdarima import auto_arima
+
+# BEFORE  (the whole "Auto-SARIMAX helper" cell)
+_COV_GRID = list(itertools.product(...))
+_M = 12
+
+def auto_sarimax_forecast(
+    train_series: pd.Series,
+    steps: int,
+    grid=_COV_GRID,
+    m: int = _M,
+) -> pd.Series:
     ...
-    print(f"  Error Metrics — {target_metric}")
-    print(f"{'═'*55}")
-
-    subset = pred_df[pred_df["FORECAST_TYPE"] == model_label]
-    if subset.empty:
-        print(f"  {model_label} — no data")
-    else:
-        y_pred = subset.sort_values("DATE").set_index("DATE")["METRIC_VALUE"]
-        common = y_actual.index.intersection(y_pred.index)
-        if not len(common):
-            print(f"  {model_label} — no overlapping dates")
-        else:
-            print_metrics(
-                model_label,
-                y_actual[common].values.astype(float),
-                y_pred[common].values.astype(float),
-            )
-    print(f"{'═'*55}")
 
 
 # AFTER
-def evaluate_pred_df(
-    pred_df: pd.DataFrame,
-    model_labels: str | list[str],          # now accepts one or many
-    target_metric: str,
-) -> None:
-    if isinstance(model_labels, str):
-        model_labels = [model_labels]
+_M = 12
 
-    y_actual = (
-        pred_df[pred_df["FORECAST_TYPE"] == "Actual"]
-        .sort_values("DATE")
-        .set_index("DATE")["METRIC_VALUE"]
+# Load default Auto-ARIMA parameters from config
+_AUTO_ARIMA_DEFAULTS: dict = cfg["auto_arima"]
+
+
+def auto_arima_forecast(
+    train_series: pd.Series,
+    steps: int,
+    arima_kwargs: dict | None = None,
+) -> pd.Series:
+    """
+    Fit pmdarima.auto_arima on train_series and forecast `steps` ahead.
+
+    Parameters
+    ----------
+    train_series  : endogenous training series
+    steps         : number of periods to forecast
+    arima_kwargs  : optional per-covariate overrides merged on top of the
+                    config defaults (e.g. {"max_p": 2, "max_q": 2})
+
+    Returns
+    -------
+    pd.Series of length `steps` with a RangeIndex (caller aligns dates).
+
+    Auto-ARIMA selection
+    ────────────────────
+    pmdarima searches over (p, d, q)(P, D, Q)[m] using the AIC criterion.
+    d / D = null → chosen via KPSS / CH unit-root tests automatically.
+    stepwise=True uses the Hyndman-Khandakar algorithm for speed.
+    """
+    # Merge defaults with any per-covariate overrides
+    params = {**_AUTO_ARIMA_DEFAULTS, **(arima_kwargs or {})}
+
+    # pmdarima uses None not yaml null — already handled by yaml.safe_load
+    model = auto_arima(
+        train_series,
+        seasonal          = params["seasonal"],
+        m                 = params["m"],
+        start_p           = params["start_p"],
+        start_q           = params["start_q"],
+        max_p             = params["max_p"],
+        max_q             = params["max_q"],
+        start_P           = params["start_P"],
+        start_Q           = params["start_Q"],
+        max_P             = params["max_P"],
+        max_Q             = params["max_Q"],
+        d                 = params["d"],
+        D                 = params["D"],
+        stepwise          = params["stepwise"],
+        suppress_warnings = params["suppress_warnings"],
+        error_action      = params["error_action"],
+        information_criterion = "aic",
     )
-    print(f"\n{'═'*55}")
-    print(f"  Error Metrics — {target_metric}")
-    print(f"{'═'*55}")
+    fc = model.predict(n_periods=steps)
+    return pd.Series(fc)
 
-    for label in model_labels:
-        subset = pred_df[pred_df["FORECAST_TYPE"] == label]
-        if subset.empty:
-            print(f"  {label} — no data")
-            continue
-        y_pred = subset.sort_values("DATE").set_index("DATE")["METRIC_VALUE"]
-        common = y_actual.index.intersection(y_pred.index)
-        if not len(common):
-            print(f"  {label} — no overlapping dates")
-            continue
-        print_metrics(
-            label,
-            y_actual[common].values.astype(float),
-            y_pred[common].values.astype(float),
-        )
-    print(f"{'═'*55}")
-
-# Section 10 / 11: add benchmarks to 2024 pred_df
-
-# After pred_df_2024 is created — add benchmarks for 2024 overlay
-benchmark_frames_24 = []
-for label in ["2024 0+12", "original base case"]:
-    bdf = get_benchmark(
-        metric_df, portfolio, sub_portfolio,
-        TARGET_METRIC, test_y_24.index, label,
-    )
-    if not bdf.empty:
-        benchmark_frames_24.append(bdf)
-
-pred_df_2024 = build_pred_df(
-    forecast_values = pred_df_2024[pred_df_2024["FORECAST_TYPE"] == "SARIMAX"]["METRIC_VALUE"].values,
-    test_series     = test_y_24,
-    model_label     = "SARIMAX",
-    benchmark_dfs   = benchmark_frames_24,
-)
-
-
-# Results section: updated evaluate_pred_df calls
 
 # BEFORE
-for label, pred_df in [
-    ("2023 horizon",  pred_df_2023),
-    ("2024 horizon",  pred_df_2024),
-    ("2025 forecast", pred_df_2025),
-]:
-    evaluate_pred_df(pred_df, "SARIMAX", TARGET_METRIC)
+_cov_train_23 = train_2023[_COV_NAME].astype(float)
+_fc_23 = auto_sarimax_forecast(_cov_train_23, steps=len(test_2023))
+
+_cov_train_24 = train_2024[_COV_NAME].astype(float)
+_fc_24 = auto_sarimax_forecast(_cov_train_24, steps=len(test_2024))
+
+_cov_train_25 = train_2025[_COV_NAME].astype(float)
+_fc_25 = auto_sarimax_forecast(_cov_train_25, steps=len(test_2025))
 
 # AFTER
-evaluate_pred_df(pred_df_2023, "SARIMAX", TARGET_METRIC)
+_COV_NAME = "60+ DQ Rate"
 
-evaluate_pred_df(pred_df_2024,
-    ["SARIMAX", "2024 0+12", "original base case"],
-    TARGET_METRIC)
+# Per-covariate overrides — remove keys to fall back to config defaults
+_COV_KWARGS = {
+    # "max_p": 2,   # example override
+}
 
-evaluate_pred_df(pred_df_2025,
-    ["SARIMAX", "2024 0+12", "2025 0+12", "original base case"],
-    TARGET_METRIC)
+_cov_train_23 = train_2023[_COV_NAME].astype(float)
+_fc_23 = auto_arima_forecast(_cov_train_23, steps=len(test_2023), arima_kwargs=_COV_KWARGS)
+_fc_23.index = test_2023.index
+cov_forecasts_2023[_COV_NAME] = _fc_23
 
+_cov_train_24 = train_2024[_COV_NAME].astype(float)
+_fc_24 = auto_arima_forecast(_cov_train_24, steps=len(test_2024), arima_kwargs=_COV_KWARGS)
+_fc_24.index = test_2024.index
+cov_forecasts_2024[_COV_NAME] = _fc_24
 
-# Both notebooks — Combined plot call
+_cov_train_25 = train_2025[_COV_NAME].astype(float)
+_fc_25 = auto_arima_forecast(_cov_train_25, steps=len(test_2025), arima_kwargs=_COV_KWARGS)
+_fc_25.index = test_2025.index
+cov_forecasts_2025[_COV_NAME] = _fc_25
 
-# BEFORE
-plot_all_horizons(pred_df_2023, pred_df_2024, pred_df_2025, TARGET_METRIC)
+print(f"{_COV_NAME!r} — selected order: {model_summary_str(_cov_train_25, _COV_KWARGS)}")
 
-# AFTER — pass pred_2023 only when weighted_tuning was used
-plot_all_horizons(
-    pred_2024     = pred_df_2024,
-    pred_2025     = pred_df_2025,
-    target_metric = TARGET_METRIC,
-    pred_2023     = pred_df_2023 if WEIGHTED_TUNING else None,
-)
+############3
 
+def model_summary_str(train_series, kwargs):
+    """Return the selected ARIMA order string for a quick sanity check."""
+    params = {**_AUTO_ARIMA_DEFAULTS, **kwargs}
+    m = auto_arima(train_series, seasonal=params["seasonal"], m=params["m"],
+                   start_p=params["start_p"], start_q=params["start_q"],
+                   max_p=params["max_p"], max_q=params["max_q"],
+                   start_P=params["start_P"], start_Q=params["start_Q"],
+                   max_P=params["max_P"], max_Q=params["max_Q"],
+                   d=params["d"], D=params["D"],
+                   stepwise=params["stepwise"],
+                   suppress_warnings=True, error_action="ignore")
+    return str(m.order) + str(m.seasonal_order)
