@@ -1,144 +1,191 @@
-# config.yaml
+# BEFORE
+def build_full_exog(
+    train_df, test_df,
+    train_y, test_y,
+    cov_train_forecasts, cov_test_forecasts,
+    dummy_cols, lag_cols, covariates,
+) -> tuple:
 
-# ── Auto-ARIMA settings for covariate forecasting (Notebook 02 only) ─────────
-auto_arima:
-  seasonal:          true
-  m:                 12
-  start_p:           0
-  start_q:           0
-  max_p:             1
-  max_q:             3
-  start_P:           0
-  start_Q:           0
-  max_P:             2
-  max_Q:             2
-  d:                 null     # null → auto-select via unit-root test
-  D:                 null     # null → auto-select
-  stepwise:          true
-  suppress_warnings: true
-  error_action:      "ignore"
+    lag_train = build_exog_from_series(train_y)[lag_cols]
 
-# ADD to the imports cell
-from pmdarima import auto_arima
+    # ← DATA LEAKAGE: uses actual test_y values to compute lags
+    lag_test = build_exog_from_series(
+        pd.concat([train_y, test_y])
+    )[lag_cols].loc[test_y.index]
 
-# BEFORE  (the whole "Auto-SARIMAX helper" cell)
-_COV_GRID = list(itertools.product(...))
-_M = 12
-
-def auto_sarimax_forecast(
-    train_series: pd.Series,
-    steps: int,
-    grid=_COV_GRID,
-    m: int = _M,
-) -> pd.Series:
     ...
 
+    train_exog = pd.concat([train_df[dummy_cols], cov_train_df, lag_train], axis=1)
+    test_exog  = pd.concat([test_df[dummy_cols],  cov_test_df,  lag_test],  axis=1)
+
+    # ← WRONG: bfill on test fills NaNs with future actuals
+    train_exog = train_exog.bfill()
+    test_exog  = test_exog.bfill()
+
+    return train_exog, test_exog
+
+
+### 
 
 # AFTER
-_M = 12
-
-# Load default Auto-ARIMA parameters from config
-_AUTO_ARIMA_DEFAULTS: dict = cfg["auto_arima"]
-
-
-def auto_arima_forecast(
-    train_series: pd.Series,
-    steps: int,
-    arima_kwargs: dict | None = None,
-) -> pd.Series:
+def build_full_exog(
+    train_df, test_df,
+    train_y, test_y,
+    cov_train_forecasts, cov_test_forecasts,
+    dummy_cols, lag_cols, covariates,
+) -> tuple:
     """
-    Fit pmdarima.auto_arima on train_series and forecast `steps` ahead.
-
-    Parameters
-    ----------
-    train_series  : endogenous training series
-    steps         : number of periods to forecast
-    arima_kwargs  : optional per-covariate overrides merged on top of the
-                    config defaults (e.g. {"max_p": 2, "max_q": 2})
-
     Returns
     -------
-    pd.Series of length `steps` with a RangeIndex (caller aligns dates).
-
-    Auto-ARIMA selection
-    ────────────────────
-    pmdarima searches over (p, d, q)(P, D, Q)[m] using the AIC criterion.
-    d / D = null → chosen via KPSS / CH unit-root tests automatically.
-    stepwise=True uses the Hyndman-Khandakar algorithm for speed.
+    train_exog : full exog (dummies + covariates + lag features), bfill on train only
+    test_exog_base : dummies + covariates ONLY — no lag columns, no bfill.
+                     Lag features for test are built step-by-step inside
+                     recursive_forecast_with_exog to avoid data leakage.
     """
-    # Merge defaults with any per-covariate overrides
-    params = {**_AUTO_ARIMA_DEFAULTS, **(arima_kwargs or {})}
+    # ── Covariate columns ─────────────────────────────────────────
+    cov_train_parts, cov_test_parts = {}, {}
+    for col, lag in covariates.items():
+        col_name = f"{col}_lag{lag}" if lag else col
+        if lag == 0:
+            cov_train_parts[col_name] = train_df[col].values
+            cov_test_parts[col_name]  = cov_test_forecasts[col].values
+        else:
+            full_series = pd.concat([train_df[col], test_df[col]])
+            cov_train_parts[col_name] = full_series.shift(lag).loc[train_df.index].values
+            # lag > 0 means we look back into training → no leakage
+            cov_test_parts[col_name]  = full_series.shift(lag).loc[test_df.index].values
 
-    # pmdarima uses None not yaml null — already handled by yaml.safe_load
-    model = auto_arima(
-        train_series,
-        seasonal          = params["seasonal"],
-        m                 = params["m"],
-        start_p           = params["start_p"],
-        start_q           = params["start_q"],
-        max_p             = params["max_p"],
-        max_q             = params["max_q"],
-        start_P           = params["start_P"],
-        start_Q           = params["start_Q"],
-        max_P             = params["max_P"],
-        max_Q             = params["max_Q"],
-        d                 = params["d"],
-        D                 = params["D"],
-        stepwise          = params["stepwise"],
-        suppress_warnings = params["suppress_warnings"],
-        error_action      = params["error_action"],
-        information_criterion = "aic",
+    cov_train_df = pd.DataFrame(cov_train_parts, index=train_df.index)
+    cov_test_df  = pd.DataFrame(cov_test_parts,  index=test_df.index)
+
+    # ── Lag features — training only ─────────────────────────────
+    # bfill is safe here: fills NaN lags at the very start of training history
+    lag_train = build_exog_from_series(train_y)[lag_cols].bfill()
+
+    # ── Assemble ──────────────────────────────────────────────────
+    train_exog = pd.concat(
+        [train_df[dummy_cols], cov_train_df, lag_train], axis=1
+    ).bfill()   # bfill only on train
+
+    # test_exog_base has NO lag columns — lags are computed in the recursive loop
+    test_exog_base = pd.concat(
+        [test_df[dummy_cols], cov_test_df], axis=1
+    )           # NO bfill on test
+
+    return train_exog, test_exog_base
+
+#### recursive_forecast_with_exog
+
+# BEFORE — inside the loop, lag computation was hardcoded
+for col in lag_cols:
+    if col == "lag_1":
+        lag_vals[col] = float(hist.iloc[-1])
+    elif col == "lag_12":
+        lag_vals[col] = float(hist.iloc[-12]) if len(hist) >= 12 else float(hist.iloc[0])
+    elif col == "ma_3":
+        lag_vals[col] = float(hist.iloc[-3:].mean())
+    elif col == "month_num":
+        lag_vals[col] = int(pd.to_datetime(dt).month)
+    else:
+        n = int(col.split("_")[1])
+        lag_vals[col] = float(hist.iloc[-n]) if len(hist) >= n else float(hist.iloc[0])
+
+
+# AFTER — generic, works for all horizons
+# hist = train_y at start; grows with forecasted values each step.
+# For test step t and lag k:
+#   t <= k  →  hist.iloc[-k] points into training actuals  ✓
+#   t >  k  →  hist.iloc[-k] points to a previously forecasted value  ✓
+for col in lag_cols:
+    if col == "month_num":
+        lag_vals[col] = int(pd.to_datetime(dt).month)
+    elif col == "quat_num":
+        lag_vals[col] = int(pd.to_datetime(dt).quarter)
+    elif col.startswith("ma_"):
+        window = int(col.split("_")[1])
+        # rolling mean over last `window` values — all from hist (no leakage)
+        lag_vals[col] = float(hist.iloc[-window:].mean()) if len(hist) >= window \
+                        else float(hist.mean())
+    elif col.startswith("lag_"):
+        k = int(col.split("_")[1])
+        # hist always contains train actuals + forecasted values so far
+        lag_vals[col] = float(hist.iloc[-k]) if len(hist) >= k \
+                        else float(hist.iloc[0])
+    else:
+        raise ValueError(f"Unknown lag column: {col!r}. "
+                         "Add a handler in recursive_forecast_with_exog.")
+
+
+
+###########
+
+# BEFORE — 2023 and 2024 used direct forecast
+pred_df_2023, result_2023 = fit_and_forecast(
+    train_y_23, test_y_23, train_exog_23, test_exog_23, best_params
+)
+pred_df_2024, result_2024 = fit_and_forecast(
+    train_y_24, test_y_24, train_exog_24, test_exog_24, best_params
+)
+
+
+# AFTER — fit model and forecast recursively for all three horizons
+
+def fit_and_forecast_recursive(
+    train_y, test_y,
+    train_exog, test_exog_base,      # note: test_exog_base has no lag cols
+    params, lag_cols, dummy_cols,
+    m=_M, model_label="SARIMAX",
+):
+    """
+    Fits SARIMAX on train, then forecasts test using recursive step-by-step
+    prediction to correctly handle lag features without data leakage.
+    """
+    p,d,q = int(params.p), int(params.d), int(params.q)
+    P,D,Q = int(params.P), int(params.D), int(params.Q)
+
+    result = SARIMAX(
+        train_y, exog=train_exog,
+        order=(p,d,q), seasonal_order=(P,D,Q,m),
+        trend="n",
+        enforce_stationarity=False, enforce_invertibility=False,
+    ).fit(disp=False)
+
+    fc = recursive_forecast_with_exog(
+        result_obj    = result,
+        history       = train_y,
+        future_index  = test_y.index,
+        future_cov_df = test_exog_base,   # dummies + covariates only
+        lag_cols      = lag_cols,
+        dummy_cols    = dummy_cols,
     )
-    fc = model.predict(n_periods=steps)
-    return pd.Series(fc)
 
+    pred_df = build_pred_df(fc.values, test_y, model_label=model_label)
+    return pred_df, result
+
+
+# ── All three horizons now use the same leakage-free function ─────
+pred_df_2023, result_2023 = fit_and_forecast_recursive(
+    train_y_23, test_y_23, train_exog_23, test_exog_23,
+    best_params, LAG_COLS, DUMMY_COLS,
+)
+pred_df_2024, result_2024 = fit_and_forecast_recursive(
+    train_y_24, test_y_24, train_exog_24, test_exog_24,
+    best_params, LAG_COLS, DUMMY_COLS,
+)
+pred_df_2025, result_2025 = fit_and_forecast_recursive(
+    train_y_25, test_y_25, train_exog_25, test_exog_25,
+    best_params, LAG_COLS, DUMMY_COLS,
+)
+
+########
 
 # BEFORE
-_cov_train_23 = train_2023[_COV_NAME].astype(float)
-_fc_23 = auto_sarimax_forecast(_cov_train_23, steps=len(test_2023))
+train_exog_23, test_exog_23 = build_full_exog(...)
+train_exog_24, test_exog_24 = build_full_exog(...)
+train_exog_25, test_exog_25 = build_full_exog(...)
 
-_cov_train_24 = train_2024[_COV_NAME].astype(float)
-_fc_24 = auto_sarimax_forecast(_cov_train_24, steps=len(test_2024))
-
-_cov_train_25 = train_2025[_COV_NAME].astype(float)
-_fc_25 = auto_sarimax_forecast(_cov_train_25, steps=len(test_2025))
-
-# AFTER
-_COV_NAME = "60+ DQ Rate"
-
-# Per-covariate overrides — remove keys to fall back to config defaults
-_COV_KWARGS = {
-    # "max_p": 2,   # example override
-}
-
-_cov_train_23 = train_2023[_COV_NAME].astype(float)
-_fc_23 = auto_arima_forecast(_cov_train_23, steps=len(test_2023), arima_kwargs=_COV_KWARGS)
-_fc_23.index = test_2023.index
-cov_forecasts_2023[_COV_NAME] = _fc_23
-
-_cov_train_24 = train_2024[_COV_NAME].astype(float)
-_fc_24 = auto_arima_forecast(_cov_train_24, steps=len(test_2024), arima_kwargs=_COV_KWARGS)
-_fc_24.index = test_2024.index
-cov_forecasts_2024[_COV_NAME] = _fc_24
-
-_cov_train_25 = train_2025[_COV_NAME].astype(float)
-_fc_25 = auto_arima_forecast(_cov_train_25, steps=len(test_2025), arima_kwargs=_COV_KWARGS)
-_fc_25.index = test_2025.index
-cov_forecasts_2025[_COV_NAME] = _fc_25
-
-print(f"{_COV_NAME!r} — selected order: {model_summary_str(_cov_train_25, _COV_KWARGS)}")
-
-############3
-
-def model_summary_str(train_series, kwargs):
-    """Return the selected ARIMA order string for a quick sanity check."""
-    params = {**_AUTO_ARIMA_DEFAULTS, **kwargs}
-    m = auto_arima(train_series, seasonal=params["seasonal"], m=params["m"],
-                   start_p=params["start_p"], start_q=params["start_q"],
-                   max_p=params["max_p"], max_q=params["max_q"],
-                   start_P=params["start_P"], start_Q=params["start_Q"],
-                   max_P=params["max_P"], max_Q=params["max_Q"],
-                   d=params["d"], D=params["D"],
-                   stepwise=params["stepwise"],
-                   suppress_warnings=True, error_action="ignore")
-    return str(m.order) + str(m.seasonal_order)
+# AFTER — name makes clear this is the base (no lags) for test
+train_exog_23, test_exog_23 = build_full_exog(...)   # test_exog_23 = base only
+train_exog_24, test_exog_24 = build_full_exog(...)   # test_exog_24 = base only
+train_exog_25, test_exog_25 = build_full_exog(...)   # test_exog_25 = base only
+# variable names stay the same — just be aware they no longer contain lag cols
